@@ -1,0 +1,135 @@
+"""
+从本机 Moomoo / Futu OpenD 拉取：日线行情 + 投行目标价历史，输出 regression.py 可用的 CSV。
+
+前提：本机已运行并登录 OpenD（默认 127.0.0.1:11111），且 pip install futu-api
+
+用法：
+    python fetch_moomoo.py --code US.AAPL --start 2023-01-01 --market-code US.SPY --out data_AAPL.csv
+
+目标价历史怎么拼：
+    get_research_rating_summary 按机构列出覆盖的券商；再对每家机构取评级详情，
+    得到它历次 (推荐日期, 评级, 目标价)。每个交易日取每家机构"过去 365 天内最近一次"
+    的目标价，求均值/最高/最低/机构数 —— 这和 Bloomberg/IBES 的一致目标价口径相同。
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+
+import numpy as np
+import pandas as pd
+from futu import RET_OK, AuType, KLType, OpenQuoteContext
+
+RATING_SCORE = {"STRONG_BUY": 5, "BUY": 4, "HOLD": 3, "UNDERPERFORM": 2, "SELL": 1}
+
+
+def fetch_kline(ctx, code, start, end) -> pd.DataFrame:
+    frames, key = [], None
+    while True:
+        ret, data, key = ctx.request_history_kline(code, start=start, end=end, ktype=KLType.K_DAY,
+                                                   autype=AuType.QFQ, max_count=1000, page_req_key=key)
+        if ret != RET_OK:
+            raise RuntimeError(f"K线获取失败 {code}: {data}")
+        frames.append(data)
+        if key is None:
+            break
+    df = pd.concat(frames)
+    df["date"] = pd.to_datetime(df["time_key"]).dt.normalize()
+    return df.set_index("date")[["open", "high", "low", "close", "volume"]]
+
+
+def _paged_summary(ctx, code):
+    rows, key = [], None
+    while True:
+        ret, res = ctx.get_research_rating_summary(code, num=50, next_key=key)
+        if ret != RET_OK:
+            raise RuntimeError(f"评级汇总获取失败: {res}  (检查账户是否有该市场行情/研报权限)")
+        rows += res.get("inst_rating_summary_list", [])
+        key = res.get("next_key", "-1")
+        if key in (None, "", "-1"):
+            return rows
+        time.sleep(0.5)
+
+
+def fetch_target_history(ctx, code) -> pd.DataFrame:
+    """返回每条机构评级记录: date, institution, rating, target_price"""
+    recs = []
+    for row in _paged_summary(ctx, code):
+        inst = row.get("institution_info", {})
+        uid, name = inst.get("institution_uid"), inst.get("institution_name") or inst.get("institution_en_name")
+        items = row.get("rating_item_list", [])
+        if uid:  # 取该机构的完整历史
+            key = None
+            while True:
+                ret, det = ctx.get_research_rating_summary(code, uid=str(uid), num=50, next_key=key)
+                if ret != RET_OK:
+                    break
+                items = items + det.get("inst_rating_detail", {}).get("rating_item_list", [])
+                key = det.get("next_key", "-1")
+                if key in (None, "", "-1"):
+                    break
+                time.sleep(0.5)
+            time.sleep(0.5)  # 研报接口有频率限制
+        for it in items:
+            d = it.get("recommendation_date_str") or it.get("recommendation_date")
+            tp = it.get("target_price")
+            if d and tp and tp > 0:
+                recs.append(dict(date=pd.to_datetime(d, errors="coerce"), institution=name,
+                                 rating=it.get("rating"), target_price=float(tp)))
+    df = pd.DataFrame(recs).dropna(subset=["date"]).drop_duplicates()
+    return df.sort_values("date")
+
+
+def daily_consensus(recs: pd.DataFrame, dates: pd.DatetimeIndex, window_days=365) -> pd.DataFrame:
+    out = []
+    for d in dates:
+        live = recs[(recs["date"] <= d) & (recs["date"] > d - pd.Timedelta(days=window_days))]
+        last = live.sort_values("date").groupby("institution").tail(1)
+        if last.empty:
+            out.append([np.nan] * 5)
+            continue
+        tp = last["target_price"]
+        score = last["rating"].map(RATING_SCORE).mean()
+        out.append([tp.mean(), tp.max(), tp.min(), len(last), score])
+    return pd.DataFrame(out, index=dates,
+                        columns=["target_price", "target_high", "target_low", "n_analysts", "rating_score"])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--code", required=True, help="如 US.AAPL / HK.00700 / SH.600519")
+    ap.add_argument("--start", default="2023-01-01")
+    ap.add_argument("--end", default=pd.Timestamp.today().strftime("%Y-%m-%d"))
+    ap.add_argument("--market-code", default="US.SPY", help="大盘基准，如 US.SPY / HK.800000 / SH.000300")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=11111)
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+
+    ctx = OpenQuoteContext(host=a.host, port=a.port)
+    try:
+        px = fetch_kline(ctx, a.code, a.start, a.end)
+        mkt = fetch_kline(ctx, a.market_code, a.start, a.end)["close"].rename("market_close")
+        recs = fetch_target_history(ctx, a.code)
+        ret, cons = ctx.get_research_analyst_consensus(a.code)
+    finally:
+        ctx.close()
+
+    print(f"K线 {len(px)} 天；评级记录 {len(recs)} 条，机构 {recs['institution'].nunique() if len(recs) else 0} 家")
+    if ret == RET_OK:
+        print(f"当前一致预期：平均目标价 {cons.get('average')}，最高 {cons.get('highest')}，最低 {cons.get('lowest')}，"
+              f"覆盖 {cons.get('total')} 家，评级 {cons.get('rating')}")
+    if len(recs):
+        print(f"最早评级记录日期：{recs['date'].min().date()}")
+
+    df = px.join(mkt).join(daily_consensus(recs, px.index))
+    df.index.name = "date"
+    out = a.out or f"data_{a.code.replace('.', '_')}.csv"
+    df.to_csv(out)
+    recs.to_csv(out.replace(".csv", "_ratings_raw.csv"), index=False)
+    print(f"已保存 {out}（以及原始评级记录 {out.replace('.csv', '_ratings_raw.csv')}）")
+
+
+if __name__ == "__main__":
+    main()
