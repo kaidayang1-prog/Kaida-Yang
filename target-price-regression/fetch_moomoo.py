@@ -47,7 +47,7 @@ def fetch_kline(ctx, code, start, end) -> pd.DataFrame:
 def _paged_summary(ctx, code):
     rows, key = [], None
     while True:
-        ret, res = ctx.get_research_rating_summary(code, num=50, next_key=key)
+        ret, res = ctx.get_research_rating_summary(code, num=20, next_key=key)
         if ret != RET_OK:
             raise RuntimeError(f"评级汇总获取失败: {res}  (检查账户是否有该市场行情/研报权限)")
         rows += res.get("inst_rating_summary_list", [])
@@ -67,7 +67,7 @@ def fetch_target_history(ctx, code) -> pd.DataFrame:
         if uid:  # 取该机构的完整历史
             key = None
             while True:
-                ret, det = ctx.get_research_rating_summary(code, uid=str(uid), num=50, next_key=key)
+                ret, det = ctx.get_research_rating_summary(code, uid=str(uid), num=20, next_key=key)
                 if ret != RET_OK:
                     break
                 items = items + det.get("inst_rating_detail", {}).get("rating_item_list", [])
