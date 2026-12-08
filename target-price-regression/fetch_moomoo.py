@@ -1,7 +1,7 @@
 """
 从本机 Moomoo / Futu OpenD 拉取：日线行情 + 投行目标价历史，输出 regression.py 可用的 CSV。
 
-前提：本机已运行并登录 OpenD（默认 127.0.0.1:11111），且 pip install futu-api
+前提：本机已运行并登录 OpenD（默认 127.0.0.1:11111），且 pip install moomoo-api（或 futu-api）
 
 用法：
     python fetch_moomoo.py --code US.AAPL --start 2023-01-01 --market-code US.SPY --out data_AAPL.csv
@@ -19,7 +19,12 @@ import time
 
 import numpy as np
 import pandas as pd
-from futu import RET_OK, AuType, KLType, OpenQuoteContext
+try:  # moomoo-api（pip install moomoo-api）与 futu-api 接口完全相同，优先用 moomoo
+    import moomoo as sdk
+    from moomoo import RET_OK, AuType, KLType, OpenQuoteContext
+except ImportError:
+    import futu as sdk
+    from futu import RET_OK, AuType, KLType, OpenQuoteContext
 
 RATING_SCORE = {"STRONG_BUY": 5, "BUY": 4, "HOLD": 3, "UNDERPERFORM": 2, "SELL": 1}
 
@@ -108,9 +113,8 @@ def main():
     a = ap.parse_args()
 
     if not hasattr(OpenQuoteContext, "get_research_rating_summary"):
-        import futu
-        raise SystemExit(f"当前 futu-api 版本 {getattr(futu, '__version__', '?')} 太旧，没有研报接口。\n"
-                         "请运行: pip3 install --upgrade futu-api   并把 OpenD 升级到最新版后重试。")
+        raise SystemExit(f"当前 {sdk.__name__} SDK 版本 {getattr(sdk, '__version__', '?')} 太旧，没有研报接口。\n"
+                         "请运行: pip3 install --upgrade moomoo-api   并把 OpenD 升级到最新版后重试。")
     ctx = OpenQuoteContext(host=a.host, port=a.port)
     try:
         px = fetch_kline(ctx, a.code, a.start, a.end)
