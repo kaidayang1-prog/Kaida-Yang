@@ -107,6 +107,10 @@ def main():
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
 
+    if not hasattr(OpenQuoteContext, "get_research_rating_summary"):
+        import futu
+        raise SystemExit(f"当前 futu-api 版本 {getattr(futu, '__version__', '?')} 太旧，没有研报接口。\n"
+                         "请运行: pip3 install --upgrade futu-api   并把 OpenD 升级到最新版后重试。")
     ctx = OpenQuoteContext(host=a.host, port=a.port)
     try:
         px = fetch_kline(ctx, a.code, a.start, a.end)
