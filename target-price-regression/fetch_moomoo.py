@@ -44,45 +44,68 @@ def fetch_kline(ctx, code, start, end) -> pd.DataFrame:
     return df.set_index("date")[["open", "high", "low", "close", "volume"]]
 
 
-def _paged_summary(ctx, code):
-    rows, key = [], None
-    while True:
-        ret, res = ctx.get_research_rating_summary(code, num=20, next_key=key)
+def _log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _pages(call, list_getter, what, max_pages=30):
+    """通用翻页：遇到 next_key 为 -1/空、重复、空页或超过 max_pages 都停止，防止死循环。"""
+    rows, key, seen = [], None, set()
+    for page in range(max_pages):
+        ret, res = call(key)
         if ret != RET_OK:
-            raise RuntimeError(f"评级汇总获取失败: {res}  (检查账户是否有该市场行情/研报权限)")
-        rows += res.get("inst_rating_summary_list", [])
+            raise RuntimeError(res)
+        got = list_getter(res) or []
+        rows += got
         key = res.get("next_key", "-1")
-        if key in (None, "", "-1"):
-            return rows
-        time.sleep(0.5)
+        if not got or key in (None, "", "-1") or key in seen:
+            break
+        seen.add(key)
+        time.sleep(0.6)  # 研报接口有频率限制
+    return rows
+
+
+def _to_date(it):
+    d = it.get("recommendation_date_str")
+    if d:
+        return pd.to_datetime(d, errors="coerce")
+    d = it.get("recommendation_date")
+    if d:
+        d = float(d)
+        return pd.to_datetime(d / 1000 if d > 1e11 else d, unit="s", errors="coerce")
+    return pd.NaT
 
 
 def fetch_target_history(ctx, code) -> pd.DataFrame:
     """返回每条机构评级记录: date, institution, rating, target_price"""
+    _log("开始拉取机构评级汇总 ...")
+    try:
+        summary = _pages(lambda k: ctx.get_research_rating_summary(code, num=20, next_key=k),
+                         lambda r: r.get("inst_rating_summary_list"), "汇总")
+    except RuntimeError as e:
+        raise SystemExit(f"评级汇总获取失败: {e}  (检查账户是否有该市场行情/研报权限)")
+    _log(f"共 {len(summary)} 家机构，开始逐家拉取历史评级 ...")
+
     recs = []
-    for row in _paged_summary(ctx, code):
+    for i, row in enumerate(summary, 1):
         inst = row.get("institution_info", {})
         uid, name = inst.get("institution_uid"), inst.get("institution_name") or inst.get("institution_en_name")
-        items = row.get("rating_item_list", [])
-        if uid:  # 取该机构的完整历史
-            key = None
-            while True:
-                ret, det = ctx.get_research_rating_summary(code, uid=str(uid), num=20, next_key=key)
-                if ret != RET_OK:
-                    break
-                items = items + det.get("inst_rating_detail", {}).get("rating_item_list", [])
-                key = det.get("next_key", "-1")
-                if key in (None, "", "-1"):
-                    break
-                time.sleep(0.5)
-            time.sleep(0.5)  # 研报接口有频率限制
+        items = list(row.get("rating_item_list", []))
+        if uid:
+            try:
+                items += _pages(lambda k: ctx.get_research_rating_summary(code, uid=str(uid), num=20, next_key=k),
+                                lambda r: r.get("inst_rating_detail", {}).get("rating_item_list"), name)
+            except RuntimeError as e:
+                _log(f"  {name}: 历史详情获取失败（{e}），只用汇总里的记录")
+            time.sleep(0.6)
+        n0 = len(recs)
         for it in items:
-            d = it.get("recommendation_date_str") or it.get("recommendation_date")
             tp = it.get("target_price")
-            if d and tp and tp > 0:
-                recs.append(dict(date=pd.to_datetime(d, errors="coerce"), institution=name,
-                                 rating=it.get("rating"), target_price=float(tp)))
-    df = pd.DataFrame(recs).dropna(subset=["date"]).drop_duplicates()
+            if tp and tp > 0:
+                recs.append(dict(date=_to_date(it), institution=name, rating=it.get("rating"), target_price=float(tp)))
+        _log(f"  [{i}/{len(summary)}] {name}: {len(recs) - n0} 条")
+    df = pd.DataFrame(recs, columns=["date", "institution", "rating", "target_price"])
+    df = df.dropna(subset=["date"]).drop_duplicates()
     return df.sort_values("date")
 
 
@@ -117,6 +140,7 @@ def main():
                          "请运行: pip3 install --upgrade moomoo-api   并把 OpenD 升级到最新版后重试。")
     ctx = OpenQuoteContext(host=a.host, port=a.port)
     try:
+        _log("拉取K线 ...")
         px = fetch_kline(ctx, a.code, a.start, a.end)
         mkt = fetch_kline(ctx, a.market_code, a.start, a.end)["close"].rename("market_close")
         recs = fetch_target_history(ctx, a.code)
