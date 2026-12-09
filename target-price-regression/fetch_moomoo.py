@@ -48,11 +48,31 @@ def _log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+_last_call = [0.0]
+_MIN_INTERVAL = 1.1  # 研报接口限频：每 30 秒最多 30 次
+
+
+def _throttled(call, key, retries=4):
+    """全局限速 + 遇到"频率太高"时等 31 秒重试。"""
+    for attempt in range(retries + 1):
+        wait = _MIN_INTERVAL - (time.time() - _last_call[0])
+        if wait > 0:
+            time.sleep(wait)
+        _last_call[0] = time.time()
+        ret, res = call(key)
+        if ret != RET_OK and "频率" in str(res) and attempt < retries:
+            _log(f"  触发限频，等待 31 秒后重试（第 {attempt + 1} 次）")
+            time.sleep(31)
+            continue
+        return ret, res
+    return ret, res
+
+
 def _pages(call, list_getter, what, max_pages=30):
     """通用翻页：遇到 next_key 为 -1/空、重复、空页或超过 max_pages 都停止，防止死循环。"""
     rows, key, seen = [], None, set()
     for page in range(max_pages):
-        ret, res = call(key)
+        ret, res = _throttled(call, key)
         if ret != RET_OK:
             raise RuntimeError(res)
         got = list_getter(res) or []
