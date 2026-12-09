@@ -181,6 +181,8 @@ def build_features(df: pd.DataFrame, horizon: int) -> pd.DataFrame:
         df["fwd_mkt_ret"] = np.log(df["market_close"].shift(-horizon) / df["market_close"])
     if "n_analysts" in df:
         df["n_analysts"] = df["n_analysts"].ffill()
+    if "rating_score" in df:
+        df["rating_score"] = df["rating_score"].ffill()
     if {"target_high", "target_low"} <= set(df.columns):
         df["target_dispersion"] = (df["target_high"] - df["target_low"]) / df["target_price"]
 
@@ -192,7 +194,7 @@ def build_features(df: pd.DataFrame, horizon: int) -> pd.DataFrame:
 CORE = ["upside", "news_sentiment", "news_sent_5d", "log_news_count", "fvg_dist",
         "rsi", "williams_r", "abn_volume"]
 EXTRA = ["asvi", "target_rev_20d", "mom_20d", "vol_20d", "dist_52w_high",
-         "macd_hist_atr", "mkt_ret_20d", "n_analysts", "target_dispersion"]
+         "macd_hist_atr", "mkt_ret_20d", "n_analysts", "target_dispersion", "rating_score"]
 
 LABELS = {
     "const": "截距",
@@ -215,6 +217,7 @@ LABELS = {
     "mkt_ret_20d": "大盘20日收益",
     "n_analysts": "分析师覆盖数",
     "target_dispersion": "目标价分歧度",
+    "rating_score": "一致评级分(1卖~5强买)",
 }
 
 
