@@ -26,22 +26,26 @@ import pandas as pd
 
 from regression import rsi, williams_r
 
-H = [1, 3, 5, 10, 20]
+H = [1, 3, 5, 10, 20]   # 以"交易日"为单位；4 小时线时自动换算成 K 线根数
+K = 1                   # 每天几根 K 线（日线 1，4 小时线 2）
 
 
 def load(path):
-    d = pd.read_csv(path, parse_dates=["date"]).set_index("date").sort_index()
+    d = pd.read_csv(path)
+    tcol = "datetime" if "datetime" in d else "date"
+    d["date"] = pd.to_datetime(d[tcol])
+    d = d.set_index("date").sort_index()
     d = d[~d.index.duplicated()]
     d["rsi"] = rsi(d["close"])
     d["wr"] = williams_r(d["high"], d["low"], d["close"])
-    d["sma200"] = d["close"].rolling(200).mean()
-    d["vol_ratio"] = d["volume"] / d["volume"].rolling(20).mean().shift(1)
+    d["sma200"] = d["close"].rolling(200 * K).mean()   # 等价于日线 200 日均线
+    d["vol_ratio"] = d["volume"] / d["volume"].rolling(20 * K).mean().shift(K)
     body = (d["close"] - d["open"]).abs()
     lower = d[["open", "close"]].min(axis=1) - d["low"]
     rng = (d["high"] - d["low"]).replace(0, np.nan)
     d["hammer"] = (lower >= 2 * body) & ((d["close"] - d["low"]) / rng >= 0.6)
     for h in H:
-        d[f"r{h}"] = d["close"].shift(-h) / d["close"] - 1
+        d[f"r{h}"] = d["close"].shift(-h * K) / d["close"] - 1
     return d
 
 
@@ -68,7 +72,10 @@ def main():
     ap.add_argument("--rsi", type=float, default=30)
     ap.add_argument("--wr", type=float, default=-80)
     ap.add_argument("--exclude", default="SPY,QQQ", help="不作为个股样本的代码")
+    ap.add_argument("--bars-per-day", type=int, default=1, help="日线 1，4 小时线 2")
     a = ap.parse_args()
+    global K
+    K = a.bars_per_day
 
     data = {os.path.basename(p)[:-4]: load(p) for p in sorted(glob.glob(f"{a.dir}/*.csv"))}
     spy = data.get("SPY")
@@ -82,11 +89,11 @@ def main():
         last = -99
         idx = d.index
         for i in np.where(sig.values)[0]:
-            if i - last <= 5:
+            if i - last <= 5 * K:
                 last = i
                 continue
             last = i
-            if i + 20 >= len(d):
+            if i + 20 * K >= len(d):
                 continue
             row = d.iloc[i]
             e = {"ticker": t, "date": idx[i], **{f"r{h}": row[f"r{h}"] for h in H},
@@ -94,7 +101,7 @@ def main():
                  "above200": row["close"] > row["sma200"] if pd.notna(row["sma200"]) else np.nan,
                  "vol_spike": row["vol_ratio"] > 1.5, "hammer": bool(row["hammer"]),
                  "spy_oversold": bool(spy is not None and idx[i] in spy.index and spy.loc[idx[i], "rsi"] < 35)}
-            fut = d.iloc[i + 1:i + 11]
+            fut = d.iloc[i + 1:i + 1 + 10 * K]
             e["探底"] = fut["low"].min() < row["low"]
             e["最大回撤10日"] = fut["low"].min() / row["close"] - 1
             e["最大反弹10日"] = fut["high"].max() / row["close"] - 1
@@ -103,26 +110,26 @@ def main():
             ex = fut[(fut["rsi"] > a.rsi) & (fut["wr"] > a.wr)]
             if len(ex):
                 j = idx.get_loc(ex.index[0])
-                if j + 20 < len(d):
+                if j + 20 * K < len(d):
                     for h in H:
-                        e[f"exit_r{h}"] = d["close"].iloc[j + h] / d["close"].iloc[j] - 1
+                        e[f"exit_r{h}"] = d["close"].iloc[j + h * K] / d["close"].iloc[j] - 1
                     e["exit_lag"] = j - i
             # 确认信号 2：5 日内收盘站上前一日最高价
-            for k in range(i + 1, min(i + 6, len(d) - 20)):
+            for k in range(i + 1, min(i + 1 + 5 * K, len(d) - 20 * K)):
                 if d["close"].iloc[k] > d["high"].iloc[k - 1]:
                     for h in H:
-                        e[f"conf_r{h}"] = d["close"].iloc[k + h] / d["close"].iloc[k] - 1
+                        e[f"conf_r{h}"] = d["close"].iloc[k + h * K] / d["close"].iloc[k] - 1
                     break
             # 确认信号 3：探底时的底背离——15 日内收盘创新低，但 RSI 高于信号日（且 %R 仍超卖）
-            fut15 = d.iloc[i + 1:i + 16]
+            fut15 = d.iloc[i + 1:i + 1 + 15 * K]
             newlow = fut15[fut15["close"] < row["close"]]
             if len(newlow):
                 k = idx.get_loc(newlow.index[0])
                 div = d["rsi"].iloc[k] > row["rsi"] + 2
                 e["新低_背离"] = bool(div)
-                if k + 20 < len(d):
+                if k + 20 * K < len(d):
                     for h in H:
-                        e[f"nl_r{h}"] = d["close"].iloc[k + h] / d["close"].iloc[k] - 1
+                        e[f"nl_r{h}"] = d["close"].iloc[k + h * K] / d["close"].iloc[k] - 1
             events.append(e)
         b = d[[f"r{h}" for h in H]].dropna().copy()
         b["date"] = b.index
@@ -133,6 +140,7 @@ def main():
     pd.set_option("display.width", 220)
 
     print(f"样本：{len(data) - len(excl & set(data))} 只股票，{bs.index.min().date()} ~ {bs.index.max().date()}")
+    print(f"K线：{'4小时' if K == 2 else '日线' if K == 1 else f'每天{K}根'}；收益持有期均以交易日计")
     print(f"信号：RSI(14) < {a.rsi} 且 Williams %R(14) < {a.wr}；事件 {len(ev)} 个，分布在 {ev['date'].nunique()} 个交易日\n")
 
     print("=" * 100 + "\n问题 1：信号出现后反弹的概率（信号日收盘买入）\n" + "=" * 100)
@@ -168,9 +176,9 @@ def main():
         rows["探底创新低·无背离"] = fwd_stats(nl[nl["新低_背离"] == False], "nl_r")
     print(fmt(pd.DataFrame(rows).T[["N", "5日胜率", "5日均值", "10日胜率", "10日均值", "20日胜率", "20日均值"]]))
     if "exit_lag" in ev:
-        print(f"\n走出超卖平均需要 {ev['exit_lag'].mean():.1f} 天；10 日内未走出超卖的事件占 {ev['exit_lag'].isna().mean():.1%}")
+        print(f"\n走出超卖平均需要 {ev['exit_lag'].mean() / K:.1f} 个交易日；10 日内未走出超卖的事件占 {ev['exit_lag'].isna().mean():.1%}")
 
-    out = f"rebound_events_rsi{int(a.rsi)}_wr{int(-a.wr)}.csv"
+    out = f"rebound_events_{'4h' if K == 2 else '1d' if K == 1 else str(K)+'bpd'}_rsi{int(a.rsi)}_wr{int(-a.wr)}.csv"
     ev.to_csv(out, index=False)
     print(f"\n事件明细已保存 {out}")
 
